@@ -5,6 +5,7 @@
 
 static const char *TAG = "RX8025T";
 static i2c_master_dev_handle_t rtc_dev_handle = NULL;
+static bool s_battery_low = false;
 
 // Funkcje pomocnicze bcd2dec, dec2bcd oraz obsługa szyny I2C i rejestrów zegara RX8025T.
 // Pełny kod implementacji sterownika można pobrać bezpośrednio ze źródła w serwisie Gist.
@@ -42,6 +43,18 @@ esp_err_t rx8025t_init(void)
             .scl_speed_hz = 100000,
         };
         ESP_ERROR_CHECK(i2c_master_bus_add_device(bus_handle, &dev_cfg, &rtc_dev_handle));
+        uint8_t reg_flag = RX8025T_REG_CTRL1;
+        uint8_t status_val = 0;
+        if (i2c_master_transmit_receive(rtc_dev_handle, &reg_flag, 1, &status_val, 1, 1000) == ESP_OK)
+        {
+            ESP_LOGW(TAG, "DIAGNOSTYKA BATERII (0x0E) = 0x%02X", status_val);
+            if ((status_val & 0x03) != 0)
+            {
+                s_battery_low = true;
+                uint8_t clear_flag[2] = {RX8025T_REG_CTRL1, 0x00};
+                i2c_master_transmit(rtc_dev_handle, clear_flag, sizeof(clear_flag), 1000);
+            }
+        }
     }
 
     uint8_t ctrl1[2] = {RX8025T_REG_CTRL1, 0x20};
@@ -94,4 +107,9 @@ esp_err_t rx8025t_set_time(const rx8025t_time_t *time)
         dec2bcd(time->year % 100)};
 
     return i2c_master_transmit(rtc_dev_handle, payload, sizeof(payload), 1000);
+}
+//==============================================================
+bool rx8025t_is_battery_low(void)
+{
+    return s_battery_low;
 }

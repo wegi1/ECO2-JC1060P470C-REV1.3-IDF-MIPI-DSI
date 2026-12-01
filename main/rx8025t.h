@@ -7,6 +7,7 @@ extern "C"
 {
 #endif
 
+#include <stdbool.h>
 #include "driver/i2c_master.h"
 #include "pins_config.h"
 
@@ -41,6 +42,7 @@ extern "C"
     esp_err_t rx8025t_init(void);
     esp_err_t rx8025t_get_time(rx8025t_time_t *time);
     esp_err_t rx8025t_set_time(const rx8025t_time_t *time);
+    bool rx8025t_is_battery_low(void);
 
 // ZAMKNIĘCIE BLOKU OCHRONNEGO DLA C++
 #ifdef __cplusplus

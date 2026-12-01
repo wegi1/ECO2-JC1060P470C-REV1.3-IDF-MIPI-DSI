@@ -58,3 +58,4 @@ void load_slide_settings_from_NVS(void);
 void draw_slide_menu_screen(void);
 void set_slide_menu(void);
 void show_all_photos_manual(void);
+void Draw_Bitmap_RGB565(uint16_t *framebuffer, uint16_t x, uint16_t y, const uint16_t *bitmap, uint16_t w, uint16_t h);
