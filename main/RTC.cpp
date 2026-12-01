@@ -31,6 +31,13 @@
 #include "wifi_portal.hpp"
 #include "vectordotsball.hpp"
 
+#include "bat_full_114x51.h"
+#include "bat_low_120x67.h"
+#include "wifi_on_55x55.h"
+#include "wifi_off_55x55.h"
+#include "ntp_on_128x70.h"
+#include "ntp_off_134x74.h"
+
 //=====================================================================================================
 // Definicje dla kanału PWM
 #define BACKLIGHT_GPIO 23
@@ -71,8 +78,11 @@ static char txt_sek[4];
 
 volatile bool ntp_read = false;
 volatile bool temp_read = false;
-
 volatile float g_outdoor_temp = -999.0f;
+
+volatile bool bat_low = false;
+volatile bool try_ntp = false;
+volatile bool try_temp = false;
 
 volatile bool is_editing_time = false;
 
@@ -146,6 +156,9 @@ void vTaskDisableColon(void *pvParameters)
         // 4. Od razu na nim GASIMY kwadraciki dwukropka
         draw_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 490, 80, 40, 40, 0);
         draw_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 490, 235, 40, 40, 0);
+        draw_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 770 - 20, 420 + 27, 16, 16, 0);
+        draw_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 685 + 8, 490 + 8, 16, 16, 0);
+
         flush_screen_vsync();
         xSemaphoreGive(fb_mutex);
         // rtc_end = esp_timer_get_time();
@@ -420,6 +433,7 @@ void vTaskWeather(void *pvParameters)
         vTaskDelay(pdMS_TO_TICKS(500));
     }
     vTaskDelay(pdMS_TO_TICKS(1000)); // 1s oddechu po zamknieciu Wi-Fi przez NTP
+    try_temp = true;
 
     while (1)
     {
@@ -441,12 +455,12 @@ void vTaskWeather(void *pvParameters)
         {
             printf("[WEATHER] Radio zajete przez NTP lub SoftAP - pomijam cykl.\n");
         }
-
+        try_temp = false;
         // Odswiezanie co 10 minut
         vTaskDelay(pdMS_TO_TICKS(10 * 60 * 1000));
+        try_temp = true;
     }
 }
-
 //=====================================================================================================
 //=====================================================================================================
 //=====================================================================================================
@@ -579,7 +593,6 @@ void tst_lcd(void)
     lcd.lcd_draw_bitmap(0, 0, LCD_H_RES, LCD_V_RES, (uint8_t *)back_buffer);
 }
 //=====================================================================================================
-
 void print_RTC(void)
 {
     if (is_editing_time == true)
@@ -615,30 +628,18 @@ void print_RTC(void)
 
     // 1. Czyszczenie jedynego bufora na czarno
     safe_clear_screen(back_buffer, 0x0000);
-    // godziny zakres x 0-460, y 0-370
-    // minuty zakres x  555-1023 y 0-370
-    // sekundy zakres x 0-200 y 375-480
-    // WEEKDAY zakres x 220-1023 y 375-480
-    // BRIGHTNESS zakres x 750-1023 y 490-600
-    // ROK zakres x 0-250 y 485-600
-    // M-C zakres x 260-512 y 485-600
-    // DAY zakres x 520-745 y 485-600
-
-    // 2. Rysowanie bazy zegara (czcionki wektorowe bezpośrednio na nim)
-    // godziny zakres x 0 - 460, y 0 - 370
-    draw_clock_perfect_monospace(back_buffer, LCD_H_RES, LCD_V_RES, digital_7_ttf, txt_godz, 2, 2, 295, 0xFFFF);
+    draw_clock_perfect_monospace(back_buffer, LCD_H_RES, LCD_V_RES, digital_7_ttf, txt_godz, 2, 2, 290, 0xFFFF);
     // minuty zakres x  555 - 1023 y 0 - 370
-    draw_clock_perfect_monospace(back_buffer, LCD_H_RES, LCD_V_RES, digital_7_ttf, txt_min, 555, 2, 295.0f, 0xFFFF); // txt_min
+    draw_clock_perfect_monospace(back_buffer, LCD_H_RES, LCD_V_RES, digital_7_ttf, txt_min, 555, 2, 290.0f, 0xFFFF); // txt_min
     // colon
     draw_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 490, 80, 40, 40, 0xFFFF);
     draw_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 490, 235, 40, 40, 0xFFFF);
 
     // sekundy zakres x 0-200 y 375-480
-    draw_clock_perfect_monospace(back_buffer, LCD_H_RES, LCD_V_RES, digital_7_ttf, txt_sek, 50, 376, 80.0f, 0xFFFF);
+    draw_clock_perfect_monospace(back_buffer, LCD_H_RES, LCD_V_RES, digital_7_ttf, txt_sek, 5, 376, 80.0f, 0xFFFF);
     int week_day = calc_dow((dane_czasu.tm_year + 1900), (dane_czasu.tm_mon + 1), dane_czasu.tm_mday);
     // WEEKDAY zakres x 220-1023 y 375-480
-    draw_text(back_buffer, LCD_H_RES, LCD_V_RES, getDayofweek(week_day), 210, 345, 160, 0xFFFF);
-
+    draw_text(back_buffer, LCD_H_RES, LCD_V_RES, getDayofweek(week_day), 160, 355, 140, 0xFFFF);
     // DATA
     draw_clock_perfect_monospace(back_buffer, LCD_H_RES, LCD_V_RES, digital_7_ttf, tekst, 8, 495, 77.0f, 0xFFFF);
     // BRIGHTNESS zakres x 750-1023 y 490-600
@@ -649,12 +650,11 @@ void print_RTC(void)
     uint16_t text_color = 0xFFFF;
     if (g_outdoor_temp < -100.0f)
         snprintf(txt_temp, sizeof(txt_temp), "--.-");
-
     else
     {
         float t_show = (g_outdoor_temp > -0.05f && g_outdoor_temp < 0.0f) ? 0.0f : g_outdoor_temp;
         snprintf(txt_temp, sizeof(txt_temp), "%.1f", t_show);
-        if (t_show <= 0.0f)
+        if (t_show <= 1.1f)
         {
             frame_color = 0x07FF;
             text_color = 0x07FF;
@@ -672,14 +672,40 @@ void print_RTC(void)
     draw_text(back_buffer, LCD_H_RES, LCD_V_RES, ".", text_x + num_w + 14, 485, 60.0f, text_color);
     draw_text(back_buffer, LCD_H_RES, LCD_V_RES, "C", text_x + num_w + 35, 492, 100.0f, text_color);
     /****************************************************************************** */
-
-    if (ntp_read == true)
+    if (ntp_read == true && temp_read == true)
     {
-        draw_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 950, 420, 40, 40, 0x07E0);
+        Draw_Bitmap_RGB565(back_buffer, 940, 433, wifi_on_55x55_map, WIFI_ON_55X55_W, WIFI_ON_55X55_H);
     }
     else
     {
-        draw_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 950, 420, 40, 40, 0xF100);
+        Draw_Bitmap_RGB565(back_buffer, 940, 433, wifi_off_55x55_map, WIFI_OFF_55X55_W, WIFI_OFF_55X55_H);
+    }
+    bat_low = rx8025t_is_battery_low();
+    if (bat_low == true)
+    {
+        Draw_Bitmap_RGB565(back_buffer, 900, 365, bat_low_120x67_map, BAT_LOW_120X67_W, BAT_LOW_120X67_H);
+    }
+    else
+    {
+        Draw_Bitmap_RGB565(back_buffer, 900, 380, bat_full_114x51_map, BAT_FULL_114X51_W, BAT_FULL_114X51_H);
+    }
+
+    if (ntp_read == true)
+    {
+        Draw_Bitmap_RGB565(back_buffer, 770, 420, ntp_on_128x70_map, NTP_ON_128X70_W, NTP_ON_128X70_H);
+    }
+    else
+    {
+        Draw_Bitmap_RGB565(back_buffer, 770, 420, ntp_off_134x74_map, NTP_OFF_134X74_W, NTP_OFF_134X74_H);
+    }
+
+    if (try_ntp == true)
+    {
+        draw_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 770 - 20, 420 + 27, 16, 16, 0x07e0);
+    }
+    if (try_temp == true)
+    {
+        draw_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 685 + 8, 490 + 8, 16, 16, 0x07e0);
     }
 
     flush_screen_vsync();
@@ -1797,10 +1823,17 @@ void vTaskFourHourIncrementer(void *pvParameters)
     // Licznik wybudzeń (6 wywołań * 4 godziny = 24 godziny)
     static int licznik_4h = 0;
     static bool ostatnia_sync_udana = false;
+    try_ntp = true;
 
     // Po restarcie urządzenia wykonujemy pierwszą natychmiastową próbę synchronizacji
     start_ntp_sync_task_async();
+    vTaskDelay(pdMS_TO_TICKS(200));
+    while (is_ntp_sync_running())
+    {
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
 
+    try_ntp = false;
     while (1)
     {
         // Zadanie śpi przez dokładnie 4 godziny
@@ -1819,6 +1852,8 @@ void vTaskFourHourIncrementer(void *pvParameters)
 
             if (!is_ntp_sync_running())
             {
+                try_ntp = true;
+
                 start_ntp_sync_task_async();
                 while (is_ntp_sync_running())
                 {
@@ -1832,12 +1867,14 @@ void vTaskFourHourIncrementer(void *pvParameters)
 
                 if (ntp_read == true)
                 {
+                    try_ntp = false;
                     ostatnia_sync_udana = true;
                     licznik_4h = 0; // Sukces! Resetujemy licznik dobowy
                     printf("[HARMONOGRAM] Cykliczna synchronizacja udana. Następna próba za 24h.\n");
                 }
                 else
                 {
+                    try_ntp = false;
                     ostatnia_sync_udana = false;
                     printf("[HARMONOGRAM] Cykliczna synchronizacja nieudana! Ponowienie nastąpi za 4 godziny.\n");
                 }
@@ -2580,6 +2617,29 @@ void show_all_photos_manual(void)
     }
     wait_for_release();
     draw_slide_menu_screen();
+}
+//=====================================================================================================
+//=====================================================================================================
+//=====================================================================================================
+void Draw_Bitmap_RGB565(uint16_t *framebuffer, uint16_t x, uint16_t y, const uint16_t *bitmap, uint16_t w, uint16_t h)
+{
+    uint16_t *my_buf = framebuffer;
+    uint16_t color;
+    my_buf = my_buf + (x) + (y * 1024);
+
+    for (uint16_t row = 0; row < h; row++)
+    {
+        for (uint16_t col = 0; col < w; col++)
+        {
+            color = bitmap[col];
+            if (color != 0)
+            {
+                my_buf[col] = bitmap[col];
+            }
+        }
+        bitmap = bitmap + w;
+        my_buf = my_buf + 1024;
+    }
 }
 //=====================================================================================================
 //=====================================================================================================
