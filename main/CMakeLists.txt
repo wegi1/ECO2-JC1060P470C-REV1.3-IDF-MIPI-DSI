@@ -26,6 +26,7 @@ idf_component_register(
         esp_new_jpeg
         esp_http_server
         esp_http_client
+        app_update
 )
 set_source_files_properties(vectordotsball.cpp PROPERTIES COMPILE_FLAGS "-O3")
 spiffs_create_partition_image(storage "${CMAKE_CURRENT_LIST_DIR}/../FOTOS" FLASH_IN_PROJECT)

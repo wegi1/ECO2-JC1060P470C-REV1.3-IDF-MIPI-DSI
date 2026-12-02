@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C"
@@ -32,6 +33,14 @@ extern "C"
      * @return true jeśli dane zostały zapisane, false w przeciwnym razie.
      */
     bool was_wifi_credentials_saved(void);
+    // Uruchamia tryb OTA przez domowy router (STA) - zwraca true i wpisuje IP do out_ip
+    bool start_ota_sta_mode(char *out_ip, size_t max_len);
+
+    // Uruchamia tryb OTA jako własny Access Point (AP: ESP32-OTA-UPDATE, IP: 192.168.4.4)
+    bool start_ota_ap_mode(void);
+
+    // Zatrzymuje serwer Web Manager i zamyka radio Wi-Fi po wyjściu z menu OTA
+    void stop_ota_mode(void);
 
 #ifdef __cplusplus
 }
