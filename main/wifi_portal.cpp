@@ -1,4 +1,6 @@
 #include "wifi_portal.hpp"
+#include "web_manager.h"
+
 #include "RTC.hpp" // Wymagane dla: save_wifi_credentials_to_SPIFFS() i start_ntp_sync_task_async()
 #include "wifi_ntp.hpp"
 
@@ -346,4 +348,80 @@ void stop_wifi_portal(void)
     esp_wifi_stop();
     s_portal_active.store(false);
     ESP_LOGI(TAG, "Portal Wi-Fi zostal zamkniety.");
+}
+static httpd_handle_t s_ota_srv = nullptr;
+static esp_netif_t *s_ota_sta_if = nullptr;
+
+bool start_ota_ap_mode(void)
+{
+    if (!ensure_wifi_stack_initialized())
+        return false;
+    if (!s_ap_netif)
+        s_ap_netif = esp_netif_create_default_wifi_ap();
+    esp_netif_dhcps_stop(s_ap_netif);
+    esp_netif_ip_info_t ip = {};
+    IP4_ADDR(&ip.ip, 192, 168, 4, 4);
+    IP4_ADDR(&ip.gw, 192, 168, 4, 4);
+    IP4_ADDR(&ip.netmask, 255, 255, 255, 0);
+    esp_netif_set_ip_info(s_ap_netif, &ip);
+    esp_netif_dhcps_start(s_ap_netif);
+    wifi_config_t cfg = {};
+    strcpy((char *)cfg.ap.ssid, "ESP32-OTA-UPDATE");
+    cfg.ap.channel = 1;
+    cfg.ap.max_connection = 2;
+    cfg.ap.authmode = WIFI_AUTH_OPEN;
+    esp_wifi_stop();
+    esp_wifi_set_mode(WIFI_MODE_AP);
+    esp_wifi_set_config(WIFI_IF_AP, &cfg);
+    esp_wifi_start();
+    s_ota_srv = web_manager_start();
+    s_portal_active.store(s_ota_srv != nullptr);
+    return s_ota_srv != nullptr;
+}
+
+void stop_ota_mode(void)
+{
+    if (s_ota_srv)
+    {
+        httpd_stop(s_ota_srv);
+        s_ota_srv = nullptr;
+    }
+    esp_wifi_stop();
+    s_portal_active.store(false);
+}
+bool start_ota_sta_mode(char *out_ip, size_t max_len)
+{
+    char ssid[33] = {0}, pass[65] = {0};
+    if (!load_wifi_credentials_from_SPIFFS(ssid, sizeof(ssid), pass, sizeof(pass)))
+        return false;
+    if (!ensure_wifi_stack_initialized())
+        return false;
+    if (!s_ota_sta_if)
+    {
+        s_ota_sta_if = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+        if (!s_ota_sta_if)
+            s_ota_sta_if = esp_netif_create_default_wifi_sta();
+    }
+    wifi_config_t cfg = {};
+    snprintf((char *)cfg.sta.ssid, sizeof(cfg.sta.ssid), "%s", ssid);
+    snprintf((char *)cfg.sta.password, sizeof(cfg.sta.password), "%s", pass);
+    esp_wifi_stop();
+    esp_wifi_set_mode(WIFI_MODE_STA);
+    esp_wifi_set_config(WIFI_IF_STA, &cfg);
+    esp_wifi_start();
+    esp_wifi_connect();
+    esp_netif_ip_info_t ip = {};
+    for (int i = 0; i < 40; i++)
+    {
+        vTaskDelay(pdMS_TO_TICKS(250));
+        if (esp_netif_get_ip_info(s_ota_sta_if, &ip) == ESP_OK && ip.ip.addr != 0)
+        {
+            snprintf(out_ip, max_len, IPSTR, IP2STR(&ip.ip));
+            s_ota_srv = web_manager_start();
+            s_portal_active.store(s_ota_srv != nullptr);
+            return s_ota_srv != nullptr;
+        }
+    }
+    esp_wifi_stop();
+    return false;
 }

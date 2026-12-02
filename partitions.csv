@@ -1,5 +1,7 @@
 # Name,   Type, SubType, Offset,  Size, Flags
-nvs,      data, nvs,     ,  24K,
-phy_init, data, phy,     ,  4K,
-factory,  app,  factory, , 2M,
-storage, data, spiffs, , 2M,
+nvs,      data, nvs,     ,        24K,
+otadata,  data, ota,     ,        8K,
+phy_init, data, phy,     ,        4K,
+storage,  data, spiffs,  ,        3M,
+ota_0,    app,  ota_0,   ,        3M,
+ota_1,    app,  ota_1,   ,        3M,
