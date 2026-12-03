@@ -95,8 +95,10 @@ static const char WM_HTML[] =
     "const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([...parts,...cd,eocd],{type:'application/zip'}));a.download='spiffs_files.zip';a.click();"
     "}finally{btn.disabled=false;btn.innerText='Pobierz wszystkie (.zip)';}}"
 
-    "window.onload=loadList;"
-    "</script></body></html>";
+    "function loadOtaInfo(){fetch('/ota_info').then(r=>r.json()).then(d=>{"
+    "document.getElementById('ota_info').innerHTML='<b>Aktywna partycja:</b> <span style=\"color:#00e676\">'+d.active_part+'</span> (kompilacja: '+d.active_dt+')<br><b>Nieaktywna partycja:</b> <span style=\"color:#ffb74d\">'+d.inactive_part+'</span> (kompilacja: '+d.inactive_dt+')';});}"
+    "window.onload=()=>{loadList();loadOtaInfo();};"
+    "</script><div class='card'><h3>5. Informacje o partycjach OTA</h3><div id='ota_info'>Ladowanie...</div></div></body></html>";
 
 // Pomocnicza funkcja dekodujaca nazwe pliku z parametru URL ?name=...
 static bool wm_get_filename_param(httpd_req_t *req, char *out_path, size_t max_len)
@@ -136,6 +138,35 @@ static esp_err_t wm_index_handler(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "text/html");
     return httpd_resp_send(req, WM_HTML, HTTPD_RESP_USE_STRLEN);
+}
+// GET /ota_info -> Zwraca aktywna i nieaktywna partycje OTA wraz z datami kompilacji
+static esp_err_t wm_ota_info_handler(httpd_req_t *req)
+{
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    const esp_partition_t *next = esp_ota_get_next_update_partition(NULL);
+
+    esp_app_desc_t run_desc = {};
+    char run_dt[48] = "nieznana";
+    if (running && esp_ota_get_partition_description(running, &run_desc) == ESP_OK)
+    {
+        snprintf(run_dt, sizeof(run_dt), "%s %s", run_desc.date, run_desc.time);
+    }
+
+    esp_app_desc_t next_desc = {};
+    char next_dt[48] = "pusta / brak obrazu";
+    if (next && esp_ota_get_partition_description(next, &next_desc) == ESP_OK)
+    {
+        snprintf(next_dt, sizeof(next_dt), "%s %s", next_desc.date, next_desc.time);
+    }
+
+    char json[256];
+    snprintf(json, sizeof(json),
+             "{\"active_part\":\"%s\",\"active_dt\":\"%s\",\"inactive_part\":\"%s\",\"inactive_dt\":\"%s\"}",
+             running ? running->label : "brak", run_dt,
+             next ? next->label : "brak", next_dt);
+
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
 }
 
 // 1. POST /ota_app -> Aktualizacja firmware
@@ -428,6 +459,8 @@ static inline httpd_handle_t web_manager_start(void)
         httpd_register_uri_handler(server, &u_getf);
         httpd_register_uri_handler(server, &u_delf);
         httpd_register_uri_handler(server, &u_dump);
+        httpd_uri_t u_oinfo = {.uri = "/ota_info", .method = HTTP_GET, .handler = wm_ota_info_handler};
+        httpd_register_uri_handler(server, &u_oinfo);
         ESP_LOGI(WM_TAG, "Web Manager uruchomiony!");
     }
     return server;
