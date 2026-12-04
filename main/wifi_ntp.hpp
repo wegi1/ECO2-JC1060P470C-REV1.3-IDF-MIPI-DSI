@@ -1,5 +1,5 @@
 #pragma once
-
+#include <stddef.h>
 #include <stdbool.h>
 #include <inttypes.h>
 
@@ -30,3 +30,22 @@ extern volatile uint8_t g_tz_loc_idx;      // 0=BYDGOSZCZ, 1=LONDYN, 2=PAKISTAN
 void apply_timezone_by_idx(uint8_t idx);
 void load_location_prefs_from_NVS(void);
 void save_location_prefs_to_NVS(uint8_t weather_idx, uint8_t tz_idx);
+
+typedef void (*c6_ota_progress_cb_t)(int percent, const char *stage_msg);
+
+#ifdef __cplusplus
+extern "C"
+{
+#endif
+
+    // Odczytuje wersje firmware koprocesora ESP32-C6 przez RPC (esp_hosted)
+    bool c6_get_fw_version_info(char *ver_str_out, size_t max_len, bool *is_v3_or_newer);
+
+    // Rozpakowuje wskazany plik z osadzonego archiwum c6_fw.zip do PSRAM
+    // i wgrywa go na koprocesor ESP32-C6 przez interfejs OTA esp_hosted
+
+    bool c6_flash_from_embedded_zip(const char *zip_entry_name, void (*progress_cb)(int percent, const char *status_text));
+
+#ifdef __cplusplus
+}
+#endif

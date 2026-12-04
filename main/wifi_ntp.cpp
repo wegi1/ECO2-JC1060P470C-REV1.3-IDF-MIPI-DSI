@@ -43,62 +43,16 @@ static volatile bool s_weather_in_progress = false;
 extern "C"
 {
 #include "esp_hosted.h"
+#undef MINIZ_NO_ARCHIVE_APIS
+#include "miniz.h"
 }
 
-extern const uint8_t c6_fw_start[] asm("_binary_c6_fw_bin_start");
-extern const uint8_t c6_fw_end[] asm("_binary_c6_fw_bin_end");
+extern const uint8_t c6_fw_zip_start[] asm("_binary_c6_fw_zip_start");
+extern const uint8_t c6_fw_zip_end[] asm("_binary_c6_fw_zip_end");
 
-static void auto_upgrade_c6_if_needed(void)
-{
-    esp_hosted_coprocessor_fwver_t ver = {};
-    if (esp_hosted_get_coprocessor_fwversion(&ver) == ESP_OK && ver.major1 < 3)
-    {
-        // in SPIFFS we need to have "c6_fw.bin" - a binary for C6 properly FW version
-        FILE *f = fopen("/spiffs/c6_fw.bin", "rb");
-        if (!f)
-        {
-            ESP_LOGE(TAG, "Brak pliku /spiffs/c6_fw.bin!");
-            return;
-        }
-        ESP_LOGW(TAG, "Wykryto starsze FW C6 (%lu.%lu.%lu). Aktualizuje ze SPIFFS...", ver.major1, ver.minor1, ver.patch1);
-
-        uint8_t *buf = (uint8_t *)heap_caps_malloc(1024, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (!buf)
-        {
-            fclose(f);
-            return;
-        }
-
-        if (esp_hosted_slave_ota_begin() == ESP_OK)
-        {
-            bool ok = true;
-            size_t n = 0;
-            while ((n = fread(buf, 1, 1024, f)) > 0)
-            {
-                if (esp_hosted_slave_ota_write(buf, n) != ESP_OK)
-                {
-                    ok = false;
-                    break;
-                }
-            }
-            if (ok && esp_hosted_slave_ota_end() == ESP_OK && esp_hosted_slave_ota_activate() == ESP_OK)
-            {
-                ESP_LOGI(TAG, "SUKCES! C6 zaktualizowane do 3.1.0! Czekam na restart...");
-                vTaskDelay(pdMS_TO_TICKS(3000));
-            }
-            else
-            {
-                ESP_LOGE(TAG, "Blad podczas wysylania paczek OTA do C6!");
-            }
-        }
-        else
-        {
-            ESP_LOGE(TAG, "esp_hosted_slave_ota_begin() odrzucone przez stary C6 2.x!");
-        }
-        free(buf);
-        fclose(f);
-    }
-}
+// Statyczny bufor 1.5 MB w PSRAM (zero fragmentacji sterty)
+static uint8_t *s_c6_uncomp_buf = NULL;
+static const size_t C6_UNCOMP_BUF_SIZE = 1536 * 1024;
 
 bool is_weather_fetch_running(void)
 {
@@ -632,4 +586,331 @@ bool fetch_weather_temperature(float *out_temp)
 
     s_weather_in_progress = false;
     return ok;
+}
+
+#include "wifi_ntp.hpp"
+
+#include <stdint.h>
+#include <string.h>
+#include <stdio.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_log.h"
+#include "esp_attr.h"
+#include "esp_err.h"
+#include "miniz.h"
+
+extern "C"
+{
+#include "esp_hosted.h"
+}
+
+// Symbole linkera dla osadzonego pliku main/c6_fw.zip (EMBED_FILES)
+extern const uint8_t c6_fw_zip_start[] asm("_binary_c6_fw_zip_start");
+extern const uint8_t c6_fw_zip_end[] asm("_binary_c6_fw_zip_end");
+
+// Pomocnicze odczyty Little-Endian bez ryzyka naruszenia wyrownania pamieci
+static inline uint16_t read_le16(const uint8_t *p)
+{
+    return static_cast<uint16_t>(p[0]) |
+           (static_cast<uint16_t>(p[1]) << 8);
+}
+
+static inline uint32_t read_le32(const uint8_t *p)
+{
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+// Dekompresuje wpis z archiwum ZIP w pamieci do s_c6_uncomp_buf
+static bool extract_zip_entry_to_psram(const char *target_name, size_t *out_size)
+{
+    if (!target_name || !out_size)
+    {
+        return false;
+    }
+
+    const uint8_t *ptr = c6_fw_zip_start;
+    const uint8_t *end = c6_fw_zip_end;
+    const size_t target_len = strlen(target_name);
+
+    // Sygnatura lokalnego naglowka pliku w ZIP: PK\x03\x04 (0x04034b50)
+    const uint32_t ZIP_LOCAL_FILE_HEADER_SIG = 0x04034b50U;
+    const size_t ZIP_LOCAL_HEADER_SIZE = 30;
+
+    while (ptr + ZIP_LOCAL_HEADER_SIZE <= end)
+    {
+        uint32_t sig = read_le32(ptr);
+        if (sig != ZIP_LOCAL_FILE_HEADER_SIG)
+        {
+            // Koniec lokalnych naglowkow (np. poczatek Central Directory 0x02014b50)
+            break;
+        }
+
+        uint16_t flags = read_le16(ptr + 6);
+        uint16_t method = read_le16(ptr + 8);
+        uint32_t comp_size = read_le32(ptr + 18);
+        uint32_t uncomp_size = read_le32(ptr + 22);
+        uint16_t fname_len = read_le16(ptr + 26);
+        uint16_t extra_len = read_le16(ptr + 28);
+
+        const uint8_t *fname_ptr = ptr + ZIP_LOCAL_HEADER_SIZE;
+        const uint8_t *data_ptr = fname_ptr + fname_len + extra_len;
+
+        if (data_ptr > end)
+        {
+            ESP_LOGE(TAG, "Uszkodzony naglowek ZIP (poza zakresem pamieci)");
+            return false;
+        }
+
+        // Bit 3 flagi oznacza Data Descriptor po danych (rozmiary w naglowku moga byc 0)
+        if ((flags & 0x0008U) != 0 && comp_size == 0)
+        {
+            ESP_LOGE(TAG, "Wpis ZIP z Data Descriptor nie jest obslugiwany");
+            return false;
+        }
+
+        if (data_ptr + comp_size > end)
+        {
+            ESP_LOGE(TAG, "Dane wpisu ZIP wykraczaja poza koniec archiwum");
+            return false;
+        }
+
+        bool name_matches = (fname_len == target_len) &&
+                            (memcmp(fname_ptr, target_name, target_len) == 0);
+
+        if (name_matches)
+        {
+            if (uncomp_size == 0 || uncomp_size > C6_UNCOMP_BUF_SIZE)
+            {
+                ESP_LOGE(TAG, "Nieprawidlowy rozmiar rozpakowanego pliku: %lu B (max: %u B)",
+                         static_cast<unsigned long>(uncomp_size),
+                         static_cast<unsigned int>(C6_UNCOMP_BUF_SIZE));
+                return false;
+            }
+
+            if (method == 0)
+            {
+                // Metoda 0: Store (bez kompresji)
+                if (comp_size != uncomp_size)
+                {
+                    ESP_LOGE(TAG, "Niezgodny rozmiar dla metody Store");
+                    return false;
+                }
+                memcpy(s_c6_uncomp_buf, data_ptr, uncomp_size);
+                *out_size = uncomp_size;
+                ESP_LOGI(TAG, "Skopiowano %s (Store): %u B", target_name, static_cast<unsigned int>(*out_size));
+                return true;
+            }
+            else if (method == 8)
+            {
+                // Metoda 8: Deflate (czysty strumien deflate bez naglowka zlib -> brak TINFL_FLAG_PARSE_ZLIB_HEADER)
+                size_t res = tinfl_decompress_mem_to_mem(
+                    s_c6_uncomp_buf,
+                    C6_UNCOMP_BUF_SIZE,
+                    data_ptr,
+                    comp_size,
+                    TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+
+                if (res == TINFL_DECOMPRESS_MEM_TO_MEM_FAILED || res != uncomp_size)
+                {
+                    ESP_LOGE(TAG, "Blad dekompresji Deflate dla %s (wynik=%u, oczekiwano=%lu)",
+                             target_name,
+                             static_cast<unsigned int>(res),
+                             static_cast<unsigned long>(uncomp_size));
+                    return false;
+                }
+
+                *out_size = res;
+                ESP_LOGI(TAG, "Rozpakowano %s (Deflate): %u B", target_name, static_cast<unsigned int>(*out_size));
+                return true;
+            }
+            else
+            {
+                ESP_LOGE(TAG, "Nieobslugiwana metoda kompresji ZIP: %u", static_cast<unsigned int>(method));
+                return false;
+            }
+        }
+
+        // Przejdz do kolejnego wpisu w archiwum
+        ptr = data_ptr + comp_size;
+    }
+
+    ESP_LOGE(TAG, "Nie znaleziono pliku %s w osadzonym archiwum c6_fw.zip", target_name);
+    return false;
+}
+
+bool c6_get_fw_version_info(char *ver_str_out, size_t max_len, bool *is_v3_or_newer)
+{
+    if (is_v3_or_newer)
+    {
+        *is_v3_or_newer = false;
+    }
+
+    esp_hosted_coprocessor_fwver_t ver = {};
+    esp_err_t err = esp_hosted_get_coprocessor_fwversion(&ver);
+    if (err != ESP_OK)
+    {
+        ESP_LOGW(TAG, "Nie udalo sie odczytac wersji FW C6 (err=0x%x)", static_cast<unsigned int>(err));
+        if (ver_str_out && max_len > 0)
+        {
+            snprintf(ver_str_out, max_len, "UNKNOWN (0x%x)", static_cast<unsigned int>(err));
+        }
+        return false;
+    }
+
+    if (is_v3_or_newer)
+    {
+        *is_v3_or_newer = (ver.major1 >= 3);
+    }
+
+    if (ver_str_out && max_len > 0)
+    {
+        if (ver.major1 >= 3)
+        {
+            snprintf(ver_str_out, max_len, "%lu.%lu.%lu",
+                     static_cast<unsigned long>(ver.major1),
+                     static_cast<unsigned long>(ver.minor1),
+                     static_cast<unsigned long>(ver.patch1));
+        }
+        else
+        {
+            snprintf(ver_str_out, max_len, "%lu.%lu.%lu (LEGACY)",
+                     static_cast<unsigned long>(ver.major1),
+                     static_cast<unsigned long>(ver.minor1),
+                     static_cast<unsigned long>(ver.patch1));
+        }
+    }
+
+    ESP_LOGI(TAG, "Wykryta wersja C6 FW: %lu.%lu.%lu",
+             static_cast<unsigned long>(ver.major1),
+             static_cast<unsigned long>(ver.minor1),
+             static_cast<unsigned long>(ver.patch1));
+    return true;
+}
+typedef struct
+{
+    const char *entry_name;
+    void (*cb)(int, const char *);
+    bool result;
+    volatile bool done;
+} c6_flash_task_ctx_t;
+
+bool c6_flash_impl(const char *zip_entry_name, void (*progress_cb)(int percent, const char *status_text))
+{
+    auto report = [&](int pct, const char *msg)
+    {
+        if (progress_cb)
+        {
+            progress_cb(pct, msg);
+        }
+    };
+
+    if (!zip_entry_name || zip_entry_name[0] == '\0')
+    {
+        report(0, "Invalid firmware name");
+        return false;
+    }
+    if (s_c6_uncomp_buf == NULL)
+    {
+        s_c6_uncomp_buf = (uint8_t *)heap_caps_aligned_alloc(64, C6_UNCOMP_BUF_SIZE, MALLOC_CAP_SPIRAM);
+        if (s_c6_uncomp_buf == NULL)
+        {
+            report(0, "PSRAM alloc failed!");
+            return false;
+        }
+    }
+
+    report(0, "Unpacking firmware...");
+    size_t fw_size = 0;
+    if (!extract_zip_entry_to_psram(zip_entry_name, &fw_size))
+    {
+        report(0, "ZIP unpack failed!");
+        return false;
+    }
+
+    report(5, "Starting C6 OTA...");
+    esp_err_t err = esp_hosted_slave_ota_begin();
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "esp_hosted_slave_ota_begin nie powiodlo sie: 0x%x", static_cast<unsigned int>(err));
+        report(0, "OTA begin failed!");
+        return false;
+    }
+
+    const size_t CHUNK_SIZE = 1024;
+    size_t offset = 0;
+    int last_reported_pct = -1;
+
+    while (offset < fw_size)
+    {
+        size_t to_write = fw_size - offset;
+        if (to_write > CHUNK_SIZE)
+        {
+            to_write = CHUNK_SIZE;
+        }
+
+        err = esp_hosted_slave_ota_write(const_cast<uint8_t *>(s_c6_uncomp_buf + offset), to_write);
+        if (err != ESP_OK)
+        {
+            ESP_LOGE(TAG, "esp_hosted_slave_ota_write blad na offsecie %u: 0x%x",
+                     static_cast<unsigned int>(offset),
+                     static_cast<unsigned int>(err));
+            report(0, "OTA write error!");
+            return false;
+        }
+
+        offset += to_write;
+
+        // Skalujemy postep zapisu w zakresie 5%..95%
+        int pct = 5 + static_cast<int>((static_cast<uint64_t>(offset) * 90ULL) / static_cast<uint64_t>(fw_size));
+        if (pct != last_reported_pct)
+        {
+            last_reported_pct = pct;
+            report(pct, "Flashing ESP32-C6...");
+        }
+    }
+
+    report(96, "Verifying image...");
+    err = esp_hosted_slave_ota_end();
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "esp_hosted_slave_ota_end nie powiodlo sie: 0x%x", static_cast<unsigned int>(err));
+        report(0, "OTA end failed!");
+        return false;
+    }
+
+    report(98, "Activating C6 FW...");
+    err = esp_hosted_slave_ota_activate();
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "esp_hosted_slave_ota_activate nie powiodlo sie: 0x%x", static_cast<unsigned int>(err));
+        report(0, "OTA activate failed!");
+        return false;
+    }
+
+    report(99, "Rebooting C6 (3s)...");
+    vTaskDelay(pdMS_TO_TICKS(3000));
+
+    report(100, "C6 FW Update Done!");
+    return true;
+}
+static void c6_flash_worker_task(void *pv)
+{
+    c6_flash_task_ctx_t *ctx = (c6_flash_task_ctx_t *)pv;
+    ctx->result = c6_flash_impl(ctx->entry_name, ctx->cb);
+    ctx->done = true;
+    vTaskDelete(NULL);
+}
+bool c6_flash_from_embedded_zip(const char *zip_entry_name, void (*progress_cb)(int percent, const char *status_text))
+{
+    c6_flash_task_ctx_t ctx = {zip_entry_name, progress_cb, false, false};
+    if (xTaskCreate(c6_flash_worker_task, "c6_ota", 24576, &ctx, 5, NULL) != pdPASS)
+        return false;
+    while (!ctx.done)
+        vTaskDelay(pdMS_TO_TICKS(50));
+    return ctx.result;
 }
