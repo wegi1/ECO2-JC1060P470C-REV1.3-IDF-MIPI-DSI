@@ -83,46 +83,6 @@ static bool IRAM_ATTR on_frame_complete_cb(esp_lcd_panel_handle_t panel, esp_lcd
     }
     return high_task_awoken;
 }
-
-//============================================================================================================
-//============================================================================================================
-//============================================================================================================
-
-//============================================================================================================
-//============================================================================================================
-//============================================================================================================
-void sync_internal_rtc_with_rx8025t(void)
-{
-    rx8025t_time_t rtc_hardware_time;
-
-    // 1. Pobieramy aktualny czas z fizycznej kostki RX8025T
-    if (gk_rtc_get_time(&rtc_hardware_time) == ESP_OK)
-    {
-        // 2. Przepisujemy na strukturę systemową 'struct tm'
-        struct tm sys_time;
-        sys_time.tm_sec = rtc_hardware_time.second;
-        sys_time.tm_min = rtc_hardware_time.minute;
-        sys_time.tm_hour = rtc_hardware_time.hour;
-        sys_time.tm_mday = rtc_hardware_time.day;
-        sys_time.tm_mon = rtc_hardware_time.month - 1;    // W systemie C miesiące są od 0 do 11
-        sys_time.tm_year = rtc_hardware_time.year - 1900; // System C liczy lata od roku 1900
-        sys_time.tm_wday = rtc_hardware_time.weekday;
-        sys_time.tm_isdst = -1; // Brak informacji o czasie letnim
-
-        // 3. Konwersja na znacznik czasu UNIX (liczba sekund od 1970 r.)
-        time_t t = mktime(&sys_time);
-
-        // 4. Ustawiamy wewnętrzny czas systemowy w ESP32-P4
-        struct timeval now = {.tv_sec = t, .tv_usec = 0};
-        settimeofday(&now, NULL);
-
-        ESP_LOGI("SYSTEM_RTC", "Synchronizacja udana! Wewnetrzny zegar ESP32-P4 zostal ustawiony.");
-    }
-    else
-    {
-        ESP_LOGE("SYSTEM_RTC", "BLAD SYNCHRONIZACJI! Zewnetrzny RX8025T nie odpowiedzial.");
-    }
-}
 //============================================================================================================
 //============================================================================================================
 //============================================================================================================
@@ -153,7 +113,13 @@ void test(void)
         vTaskDelay(pdMS_TO_TICKS(50));
     }
 }
-
+//============================================================================================================
+//============================================================================================================
+//============================================================================================================
+void sync_internal_rtc_with_rx8025t(void)
+{
+    // Pusta zaslepka dla kompatybilnosci z web_manager.h
+}
 //============================================================================================================
 //============================================================================================================
 //============================================================================================================
@@ -247,8 +213,6 @@ extern "C" void app_main(void)
     touch.begin();
     printf("[LOG] Dotyk GT911 pomyślnie wystartował bez konfliktów magistrali!\n");
     //============================================================================================================
-    rx8025t_init();
-    sync_internal_rtc_with_rx8025t(); // <<< WYWOŁUJEMY RAZ PO RESECIE
 
     print_internal_ram_stats("PRZED INICJALIZACJĄ ZADAŃ RTC [init_RTC_subsystem();]");
     //============================================================================================================

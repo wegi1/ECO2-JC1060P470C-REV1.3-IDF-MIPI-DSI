@@ -36,14 +36,6 @@
 
 #include "wifi_ntp.hpp" // Potrzebne do synchronizacji NTP
 #include "wifi_portal.hpp"
-#include "vectordotsball.hpp"
-
-#include "bat_full_114x51.h"
-#include "bat_low_120x67.h"
-#include "wifi_on_55x55.h"
-#include "wifi_off_55x55.h"
-#include "ntp_on_128x70.h"
-#include "ntp_off_134x74.h"
 
 //=====================================================================================================
 // Definicje dla kanału PWM
@@ -67,21 +59,13 @@ extern SemaphoreHandle_t vsync_sem;
 
 extern volatile uint8_t active_fb_idx;
 // Wskaźnik (uchwyt) do zadania gaszenia dwukropka
-TaskHandle_t hTaskDisableColon = NULL;
-TaskHandle_t hTaskTouch = NULL; // Uchwyt do zadania dotyku
-TaskHandle_t hTaskMenuEngine = NULL;
+
 TaskHandle_t hTaskHardwareTouchDriver = NULL;
 
 static const size_t BUFFER_SIZE = LCD_H_RES * LCD_V_RES * sizeof(uint16_t);
 
 // Zmienne statyczne do obsługi czasu POSIX
 static struct tm dane_czasu;
-static time_t sekundy_epoch;
-
-// Bufory tekstowe na sformatowane cyfry
-static char txt_godz[4];
-static char txt_min[4];
-static char txt_sek[4];
 
 volatile bool ntp_read = false;
 volatile bool temp_read = false;
@@ -130,51 +114,6 @@ static void draw_ntp_loc_and_tz_buttons(void)
 //=====================================================================================================
 //=====================================================================================================
 //=====================================================================================================
-// ==========================================
-// CZĘŚĆ 2 Z 3: ZADANIE FREE_RTOS I INICJALIZACJA
-// ==========================================
-void vTaskDisableColon(void *pvParameters)
-{
-    // uint64_t rtc_start = 0;
-    // uint64_t rtc_end = 0;
-    // 3. Definiujemy bufory w sposób absolutny i bezpieczny:
-
-    while (1)
-    {
-        // 1. Czekamy na sygnał wybudzenia z funkcji print_RTC()
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        if (is_editing_time)
-        {
-            continue;
-        } // Jeśli edytujemy , nie ruszaj bufora zegara!
-        // 2. Odliczamy dokładnie 500 milisekund (dwukropek świeci)
-        vTaskDelay(pdMS_TO_TICKS(500));
-        // Drugie sprawdzenie flagi is_editing_time po upływie 500ms
-        if (is_editing_time)
-        {
-            continue;
-        }
-
-        // rtc_start = esp_timer_get_time();
-        xSemaphoreTake(fb_mutex, portMAX_DELAY);
-        // 3. Kopiujemy aktualnie widoczny ekran do wolnego back_buffer (2 MB)
-        memcpy(back_buffer, (void *)fbs[active_fb_idx], LCD_H_RES * LCD_V_RES * 2);
-
-        // 4. Od razu na nim GASIMY kwadraciki dwukropka
-        draw_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 490, 80, 40, 40, 0);
-        draw_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 490, 235, 40, 40, 0);
-        draw_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 770 - 20, 420 + 27, 16, 16, 0);
-        draw_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 685 + 8, 490 + 8, 16, 16, 0);
-
-        flush_screen_vsync();
-        xSemaphoreGive(fb_mutex);
-        // rtc_end = esp_timer_get_time();
-        // printf("[PROFILER] RENDER COLON (vTaskDisableColon) zajął: %llu us\n", (rtc_end - rtc_start));
-    }
-}
-//=====================================================================================================
-//=====================================================================================================
-//=====================================================================================================
 void vTaskHardwareTouchDriver(void *pvParameters)
 {
     printf("[DRIVER] Niskopoziomowy wątek sprzętowy I2C (vTaskHardwareTouchDriver) uruchomiony.\n");
@@ -210,263 +149,6 @@ void vTaskHardwareTouchDriver(void *pvParameters)
 //=====================================================================================================
 //=====================================================================================================
 //=====================================================================================================
-void vTaskTouch(void *pvParameters)
-{
-    uint16_t touchX = 0;
-    uint16_t touchY = 0;
-
-    printf("[LOG] Wielowątkowe zadanie dotyku vTaskTouch ruszyło z prawidłowym mapowaniem rotacji!\n");
-
-    while (1)
-    {
-        if (is_editing_time)
-        {
-            vTaskDelay(pdMS_TO_TICKS(50)); // Śpij i oddaj procesor innym zadaniom
-            continue;                      // Przeskocz resztę pętli, nie sprawdzaj ekranu głównego
-        }
-        bool touched = gk_get_touch(&touchX, &touchY);
-
-        if (touched)
-        {
-            printf("[TOUCH] Odczyt fizyczny: X = %d, Y = %d\n", touchX, touchY);
-
-            // 1. HIT-BOX: SEKCJA GODZIN (Góra-Lewo)
-            if (touchY >= 1 && touchY <= 370)
-            {
-                if (touchX >= 1 && touchX <= 460)
-                {
-                    printf("[MENU] -> Wykryto kliknięcie w SEKCJĘ GODZIN!\n");
-                    if (hTaskMenuEngine != NULL)
-                    {
-                        is_editing_time = true;
-                        // Dla godzin wysyłamy wartość 1
-                        xTaskNotify(hTaskMenuEngine, 2, eSetValueWithOverwrite); // Budzimy silnik menu
-                        vTaskSuspend(NULL);                                      // <<< PEWNE SAMOZAWIESZENIE WĄTKU DOTYKU!
-                    }
-                }
-                // 2. HIT-BOX: SEKCJA MINUT (Góra-Prawo) - Łączymy elegancko przez else if na osi Y!
-                else if (touchX >= 555 && touchX <= 1023)
-                {
-                    printf("[MENU] -> vTaskTouch budzi MenuEngine i sam się zawiesza...\n");
-                    if (hTaskMenuEngine != NULL)
-                    {
-                        is_editing_time = true;
-                        // Dla godzin wysyłamy wartość 1
-                        xTaskNotify(hTaskMenuEngine, 1, eSetValueWithOverwrite); // Budzimy silnik menu
-                        vTaskSuspend(NULL);                                      // <<< PEWNE SAMOZAWIESZENIE WĄTKU DOTYKU!
-                    }
-                }
-            }
-
-            // 5. HIT-BOX: WEJŚCIE DO MENU JASNOŚCI (Osobny, czysty warunek)
-            if (touchX >= 685 && touchX <= 1023 && touchY >= 490 && touchY <= 599)
-            {
-                printf("[TOUCH] -> Wykryto kliknięcie w strefę regulacji jasności!\n");
-                if (hTaskMenuEngine != NULL)
-                {
-                    is_editing_time = true;
-                    xTaskNotify(hTaskMenuEngine, 3, eSetValueWithOverwrite); // Wybudzamy silnik wartością 3
-                    vTaskSuspend(NULL);                                      // Samozawieszenie wątku dotyku
-                }
-                old_seconds = 111;
-            }
-
-            // 4. HIT-BOX: BŁYSKAWICZNE ZEROWANIE SEKUND (Dodatkowy przycisk na ekranie głównym)
-            if (touchX >= 1 && touchX <= 200 && touchY >= 375 && touchY <= 480)
-            {
-                printf("[TOUCH] -> Wyzwalanie zerowania sekund z ekranu głównego!\n");
-
-                // Wywołujemy funkcję zerującą rejestr sprzętowy i synchronizującą ESP32P4
-                reset_seconds_to_zero();
-
-                // Wymuszamy natychmiastowe przerysowanie głównego zegara w kolejnym obiegu
-                old_seconds = 111;
-
-                // Anty-rebound (Debouncing) dla przycisku resetu
-                vTaskDelay(pdMS_TO_TICKS(250));
-            }
-            // SEKCJA ROKU
-            if (touchX >= 1 && touchX <= 250 && touchY >= 485 && touchY <= 599)
-            {
-                printf("[TOUCH] -> Wykryto kliknięcie w USTAWIENIE ROKU!\n");
-                if (hTaskMenuEngine != NULL)
-                {
-                    is_editing_time = true;
-                    xTaskNotify(hTaskMenuEngine, 6, eSetValueWithOverwrite); // Wybudzamy silnik wartością 3
-                    vTaskSuspend(NULL);                                      // Samozawieszenie wątku dotyku
-                }
-                old_seconds = 111;
-            }
-            // SEKCJA MIESIĘCY
-            if (touchX >= 260 && touchX <= 512 && touchY >= 485 && touchY <= 599)
-            {
-                printf("[TOUCH] -> Wykryto kliknięcie w USTAWIENIE MIESIĘCY!\n");
-                if (hTaskMenuEngine != NULL)
-                {
-                    is_editing_time = true;
-                    xTaskNotify(hTaskMenuEngine, 5, eSetValueWithOverwrite); // Wybudzamy silnik wartością 3
-                    vTaskSuspend(NULL);                                      // Samozawieszenie wątku dotyku
-                }
-                old_seconds = 111;
-            }
-            // SEKCJA DNI
-            if (touchX >= 520 && touchX <= 680 && touchY >= 485 && touchY <= 599)
-            {
-                printf("[TOUCH] -> Wykryto kliknięcie w USTAWIENIE DNI!\n");
-                if (hTaskMenuEngine != NULL)
-                {
-                    is_editing_time = true;
-                    xTaskNotify(hTaskMenuEngine, 4, eSetValueWithOverwrite); // Wybudzamy silnik wartością 3
-                    vTaskSuspend(NULL);                                      // Samozawieszenie wątku dotyku
-                }
-                old_seconds = 111;
-            }
-            // --- NTP --- HIT-BOX: WEJŚCIE DO MENU RĘCZNEJ SYNCHRONIZACJI NTP (Pasek stanu na dole) ---
-            if (touchX >= 220 && touchX <= 1023 && touchY >= 375 && touchY <= 480)
-            {
-                printf("[TOUCH] -> Kliknięcie w pasek stanu! Uruchamiam Menu NTP...\n");
-                if (hTaskMenuEngine != NULL)
-                {
-                    is_editing_time = true;
-                    xTaskNotify(hTaskMenuEngine, 7, eSetValueWithOverwrite); // Wybudzamy MenuEngine wartością 7
-                    vTaskSuspend(NULL);                                      // Samozawieszenie wątku dotyku
-                }
-                old_seconds = 111;
-            }
-
-            // Sprzętowy anty-rebound (Debouncing)
-            vTaskDelay(pdMS_TO_TICKS(250));
-        }
-
-        // synchronixacja RTC z RX8025T co 4 godziny (g_my_4h_counter jest inkrementowany w vTaskFourHourIncrementer)
-        if (g_my_4h_counter != 0)
-        {
-            sync_internal_rtc_with_rx8025t();
-
-            old_seconds = 111;
-            g_my_4h_counter = 0;
-            printf("[RESYNC] -> Zsynchronizowano RTC z RX8025T...\n");
-        }
-
-        // Wyzwalanie pokazu zdjęcia co 5 minut (g_trigger_auto_photo jest ustawiany w vTaskAutoPhotoTimer)
-        if (g_trigger_auto_photo == true)
-        {
-            if (!g_slide_enabled)
-            {
-                g_trigger_auto_photo = false;
-                continue;
-            }
-            printf("[TOUCH] Przechwycono sygnal auto-foto! Blokuje czas i skacze do wyswietlarki...\n");
-            is_editing_time = true;
-            time_t now_photo = time(NULL);
-            struct tm tm_photo;
-            localtime_r(&now_photo, &tm_photo);
-            uint8_t target_br = (tm_photo.tm_hour >= 20 || tm_photo.tm_hour < 6) ? BRIGHTNESS_NIGHT : BRIGHTNESS;
-
-            uint16_t tx = 0, ty = 0;
-            bool aborted = false;
-
-            char photo_path[32];
-            int photo_idx = (PHOTO_NR % g_slide_photo_count) + 1;
-            snprintf(photo_path, sizeof(photo_path), "/spiffs/FOTO%d.jpg", photo_idx);
-            struct stat st_photo;
-            if (stat(photo_path, &st_photo) != 0)
-            {
-                PHOTO_NR = 0;
-                snprintf(photo_path, sizeof(photo_path), "/spiffs/FOTO1.jpg");
-            }
-            wyswietl_jpeg_ze_spiffs(photo_path);
-            PHOTO_NR = (PHOTO_NR + 1) % g_slide_photo_count;
-
-            for (int i = 0; i < 480; i++)
-            {
-                if (gk_get_touch(&tx, &ty))
-                {
-                    aborted = true;
-                    break;
-                }
-                vTaskDelay(pdMS_TO_TICKS(25));
-            }
-            while (gk_get_touch(&tx, &ty))
-                vTaskDelay(pdMS_TO_TICKS(20));
-            for (int t = target_br; t >= 0; t--)
-            {
-                if (!aborted && gk_get_touch(&tx, &ty))
-                    aborted = true;
-                ledc_set_duty(BACKLIGHT_LEDC_MODE, BACKLIGHT_LEDC_CHANNEL, (t * 1023) / 100);
-                ledc_update_duty(BACKLIGHT_LEDC_MODE, BACKLIGHT_LEDC_CHANNEL);
-                vTaskDelay(pdMS_TO_TICKS(aborted ? 5 : 40));
-            }
-            xSemaphoreTake(fb_mutex, portMAX_DELAY);
-            safe_clear_screen(back_buffer, 0x0000);
-            flush_screen_vsync();
-            xSemaphoreGive(fb_mutex);
-            old_seconds = 111;
-            PHOTO_NR = PHOTO_NR ^ 1;
-            g_trigger_auto_photo = false;
-            while (gk_get_touch(&tx, &ty))
-                vTaskDelay(pdMS_TO_TICKS(20));
-            vTaskDelay(pdMS_TO_TICKS(150));
-            gk_get_touch(&tx, &ty);
-            is_editing_time = false;
-
-            for (int t = 0; t <= target_br; t++)
-            {
-                ledc_set_duty(BACKLIGHT_LEDC_MODE, BACKLIGHT_LEDC_CHANNEL, (t * 1023) / 100);
-                ledc_update_duty(BACKLIGHT_LEDC_MODE, BACKLIGHT_LEDC_CHANNEL);
-                vTaskDelay(pdMS_TO_TICKS(25));
-            }
-            apply_scheduled_brightness(tm_photo.tm_hour, true);
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(20));
-    }
-}
-//=====================================================================================================
-//=====================================================================================================
-//=====================================================================================================
-void vTaskWeather(void *pvParameters)
-{
-    printf("[WEATHER] Zadanie pogodowe wystartowalo na rdzeniu %d.\n", xPortGetCoreID());
-
-    // Dajemy 3 sekundy na start zadania NTP, a potem grzecznie czekamy, az NTP skonczy!
-    vTaskDelay(pdMS_TO_TICKS(3000));
-    while (is_ntp_sync_running())
-    {
-        vTaskDelay(pdMS_TO_TICKS(500));
-    }
-    vTaskDelay(pdMS_TO_TICKS(1000)); // 1s oddechu po zamknieciu Wi-Fi przez NTP
-    try_temp = true;
-
-    while (1)
-    {
-        if (!is_wifi_portal_active() && !is_ntp_sync_running())
-        {
-            float temp_val = -999.0f;
-            if (fetch_weather_temperature(&temp_val))
-            {
-                g_outdoor_temp = temp_val;
-                old_seconds = 111; // Wymuszenie odswiezenia ekranu
-                printf("[WEATHER] Zaktualizowano temperature: %.1f C\n", g_outdoor_temp);
-            }
-            else
-            {
-                printf("[WEATHER] Nie udalo sie pobrac temperatury (zachowuje poprzednia).\n");
-            }
-        }
-        else
-        {
-            printf("[WEATHER] Radio zajete przez NTP lub SoftAP - pomijam cykl.\n");
-        }
-        try_temp = false;
-        // Odswiezanie co 10 minut
-        vTaskDelay(pdMS_TO_TICKS(10 * 60 * 1000));
-        try_temp = true;
-    }
-}
-//=====================================================================================================
-//=====================================================================================================
-//=====================================================================================================
 // Funkcja wywoływana raz w app_main() w celu rejestracji zadań w jądrze FreeRTOS
 void init_RTC_subsystem(void)
 {
@@ -495,98 +177,16 @@ void init_RTC_subsystem(void)
     // TESTOWE WYŚWIETLENIE PIERWSZEGO ZDJĘCIA (Zaraz po starcie na chwilę pokaże FOTO1.jpg!)
     // Wygaszamy ekran na start, zanim pokażemy zdjęcie
     load_slide_settings_from_NVS();
-    ledc_set_duty(BACKLIGHT_LEDC_MODE, BACKLIGHT_LEDC_CHANNEL, 0);
-    ledc_update_duty(BACKLIGHT_LEDC_MODE, BACKLIGHT_LEDC_CHANNEL);
-
-    if (g_slide_enabled)
-    {
-        uint16_t tx = 0, ty = 0;
-        bool aborted = false;
-        wyswietl_jpeg_ze_spiffs("/spiffs/FOTO1.jpg");
-
-        for (int t = 0; t <= 100; t++)
-        {
-            ledc_set_duty(BACKLIGHT_LEDC_MODE, BACKLIGHT_LEDC_CHANNEL, (t * 1023) / 100);
-            ledc_update_duty(BACKLIGHT_LEDC_MODE, BACKLIGHT_LEDC_CHANNEL);
-            if (gk_get_touch(&tx, &ty))
-            {
-                aborted = true;
-                break;
-            }
-            vTaskDelay(pdMS_TO_TICKS(15));
-        }
-        for (int i = 0; !aborted && i < 200; i++)
-        {
-            if (gk_get_touch(&tx, &ty))
-            {
-                aborted = true;
-                break;
-            }
-            vTaskDelay(pdMS_TO_TICKS(25));
-        }
-        while (gk_get_touch(&tx, &ty))
-            vTaskDelay(pdMS_TO_TICKS(20));
-        for (int t = 100; t >= 0; t--)
-        {
-            if (!aborted && gk_get_touch(&tx, &ty))
-                aborted = true;
-            ledc_set_duty(BACKLIGHT_LEDC_MODE, BACKLIGHT_LEDC_CHANNEL, (t * 1023) / 100);
-            ledc_update_duty(BACKLIGHT_LEDC_MODE, BACKLIGHT_LEDC_CHANNEL);
-            vTaskDelay(pdMS_TO_TICKS(aborted ? 5 : 40));
-        }
-    }
-    wait_for_release();
     xSemaphoreTake(fb_mutex, portMAX_DELAY);
     safe_clear_screen(back_buffer, 0x0000);
     flush_screen_vsync();
     xSemaphoreGive(fb_mutex);
 
-    vTaskDelay(pdMS_TO_TICKS(500));
-    BRIGHTNESS = load_brightness_from_NVS(&BRIGHTNESS_NIGHT); // Wczytanie starej jasności
+    BRIGHTNESS = load_brightness_from_NVS(&BRIGHTNESS_NIGHT);
+    set_backlight_brightness(BRIGHTNESS);
 
-    // 1. Rejestracja zadania wygaszania dwukropka (Priorytet 5)
-    xTaskCreate(vTaskDisableColon, "TaskDisableColon", 4096, NULL, 5, &hTaskDisableColon);
-
-    // 2. Rejestracja zadania szybkiego skanowania dotyku (Priorytet 4)
-    xTaskCreate(vTaskTouch, "vTaskTouch", 8192, NULL, 4, &hTaskTouch);
-
-    xTaskCreate(vTaskMenuEngine, "vTaskMenuEngine", 8192, NULL, 4, &hTaskMenuEngine);
-
-    printf("[LOG] Podsystem RTC: Zadania mrugania i dotyku zostały pomyślnie zarejestrowane.\n");
-
-    xTaskCreatePinnedToCore(vTaskWeather, "TaskWeather", 6144, NULL, 2, NULL, 1);
-
-    // Uruchomienie cyklicznego automatu synchronizacji NTP (raz na dobę / co 4 godziny)
-    // Przypinamy go do rdzenia 1 (ekran działa na rdzeniu 0), dajemy 4096 B stosu i priorytet 2
-    BaseType_t xReturned4h = xTaskCreatePinnedToCore(
-        vTaskFourHourIncrementer, "Task4hNtp", 4096, NULL, 2, NULL, 1);
-
-    if (xReturned4h == pdPASS)
-    {
-        printf("[LOG] Podsystem RTC: Licznik 4h / 24h NTP został zarejestrowany pomyślnie.\n");
-    }
-    else
-    {
-        printf("[ERROR] Błąd uruchomienia vTaskFourHourIncrementer!\n");
-    }
-
-    printf("[LOG] Podsystem RTC: Licznik 4h został zarejestrowany.\n");
-
-    print_RTC();
-    vTaskSuspend(hTaskDisableColon);
-
-    uint8_t start_br = (dane_czasu.tm_hour >= 20 || dane_czasu.tm_hour < 6) ? BRIGHTNESS_NIGHT : BRIGHTNESS;
-    for (int t = 0; t <= start_br; t++)
-    {
-        set_backlight_brightness(uint8_t(t));
-        vTaskDelay(pdMS_TO_TICKS(50));
-    }
-    set_backlight_brightness(start_br);
-    print_RTC();
-    vTaskResume(hTaskDisableColon);
     web_manager_confirm_valid();
 }
-
 //=====================================================================================================
 //=====================================================================================================
 void tst_lcd(void)
@@ -600,142 +200,7 @@ void tst_lcd(void)
 //=====================================================================================================
 void print_RTC(void)
 {
-    if (is_editing_time == true)
-    {
-        return;
-    }
-    char tekst[32];
-
-    // uint64_t rtc_start = 0;
-    // uint64_t rtc_end = 0;
-
-    // rtc_start = esp_timer_get_time();
-    // 1. Pobieramy aktualny czas UNIX (liczba sekund od 1970 r.)
-    time(&sekundy_epoch);
-
-    // 2. Parsujemy sekundy na czytelną strukturę kalendarzową
-    localtime_r(&sekundy_epoch, &dane_czasu);
-
-    // 3. W tym momencie w 'dane_czasu.tm_sec' masz aktualną sekundę (od 0 do 59)
-    int second_now = dane_czasu.tm_sec;
-    if (old_seconds == second_now)
-    {
-        return;
-    }
-    old_seconds = second_now;
-    apply_scheduled_brightness(dane_czasu.tm_hour);
-    xSemaphoreTake(fb_mutex, portMAX_DELAY);
-
-    snprintf(tekst, sizeof(tekst), "%04d-%02d-%02d", (dane_czasu.tm_year + 1900), (dane_czasu.tm_mon + 1), dane_czasu.tm_mday);
-    snprintf(txt_godz, sizeof(txt_godz), "%02d", dane_czasu.tm_hour);
-    snprintf(txt_min, sizeof(txt_min), "%02d", dane_czasu.tm_min);
-    snprintf(txt_sek, sizeof(txt_sek), "%02d", dane_czasu.tm_sec);
-
-    // 1. Czyszczenie jedynego bufora na czarno
-    safe_clear_screen(back_buffer, 0x0000);
-    draw_clock_perfect_monospace(back_buffer, LCD_H_RES, LCD_V_RES, digital_7_ttf, txt_godz, 2, 2, 290, 0xFFFF);
-    // minuty zakres x  555 - 1023 y 0 - 370
-    draw_clock_perfect_monospace(back_buffer, LCD_H_RES, LCD_V_RES, digital_7_ttf, txt_min, 555, 2, 290.0f, 0xFFFF); // txt_min
-    // colon
-    draw_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 490, 80, 40, 40, 0xFFFF);
-    draw_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 490, 235, 40, 40, 0xFFFF);
-
-    // sekundy zakres x 0-200 y 375-480
-    draw_clock_perfect_monospace(back_buffer, LCD_H_RES, LCD_V_RES, digital_7_ttf, txt_sek, 5, 376, 80.0f, 0xFFFF);
-    int week_day = calc_dow((dane_czasu.tm_year + 1900), (dane_czasu.tm_mon + 1), dane_czasu.tm_mday);
-    // WEEKDAY zakres x 220-1023 y 375-480
-    draw_text(back_buffer, LCD_H_RES, LCD_V_RES, getDayofweek(week_day), 160, 355, 140, 0xFFFF);
-    // DATA
-    draw_clock_perfect_monospace(back_buffer, LCD_H_RES, LCD_V_RES, digital_7_ttf, tekst, 8, 495, 77.0f, 0xFFFF);
-    // BRIGHTNESS zakres x 750-1023 y 490-600
-    //**************************************************************************** */
-    // OUTDOOR TEMP (w miejscu dawnego paska jasnosci: x 750-1023, y 490-600)
-    char txt_temp[16];
-    uint16_t frame_color = 0x07E0;
-    uint16_t text_color = 0xFFFF;
-    if (g_outdoor_temp < -100.0f)
-        snprintf(txt_temp, sizeof(txt_temp), "--.-");
-    else
-    {
-        float t_show = (g_outdoor_temp > -0.05f && g_outdoor_temp < 0.0f) ? 0.0f : g_outdoor_temp;
-        snprintf(txt_temp, sizeof(txt_temp), "%.1f", t_show);
-        if (t_show <= 1.1f)
-        {
-            frame_color = 0x07FF;
-            text_color = 0x07FF;
-        }
-    }
-    if (!temp_read)
-        frame_color = 0xF100;
-    int len = strlen(txt_temp);
-    int num_w = (len * 50) - 22;
-
-    int text_x = 855 - ((num_w + 92) / 2);
-    draw_hollow_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 685, 490, (1024 - 685 - 4), (600 - 490 - 4), 4, frame_color);
-
-    draw_text(back_buffer, LCD_H_RES, LCD_V_RES, txt_temp, text_x, 492, 100.0f, text_color);
-    draw_text(back_buffer, LCD_H_RES, LCD_V_RES, ".", text_x + num_w + 14, 485, 60.0f, text_color);
-    draw_text(back_buffer, LCD_H_RES, LCD_V_RES, "C", text_x + num_w + 35, 492, 100.0f, text_color);
-    /****************************************************************************** */
-    if (ntp_read == true && temp_read == true)
-    {
-        Draw_Bitmap_RGB565(back_buffer, 940, 433, wifi_on_55x55_map, WIFI_ON_55X55_W, WIFI_ON_55X55_H);
-    }
-    else
-    {
-        Draw_Bitmap_RGB565(back_buffer, 940, 433, wifi_off_55x55_map, WIFI_OFF_55X55_W, WIFI_OFF_55X55_H);
-    }
-    bat_low = rx8025t_is_battery_low();
-    if (bat_low == true)
-    {
-        Draw_Bitmap_RGB565(back_buffer, 900, 365, bat_low_120x67_map, BAT_LOW_120X67_W, BAT_LOW_120X67_H);
-    }
-    else
-    {
-        Draw_Bitmap_RGB565(back_buffer, 900, 380, bat_full_114x51_map, BAT_FULL_114X51_W, BAT_FULL_114X51_H);
-    }
-
-    if (ntp_read == true)
-    {
-        Draw_Bitmap_RGB565(back_buffer, 770, 420, ntp_on_128x70_map, NTP_ON_128X70_W, NTP_ON_128X70_H);
-    }
-    else
-    {
-        Draw_Bitmap_RGB565(back_buffer, 770, 420, ntp_off_134x74_map, NTP_OFF_134X74_W, NTP_OFF_134X74_H);
-    }
-
-    if (try_ntp == true)
-    {
-        draw_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 770 - 20, 420 + 27, 16, 16, 0x07e0);
-    }
-    if (try_temp == true)
-    {
-        draw_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 685 + 8, 490 + 8, 16, 16, 0x07e0);
-    }
-
-    flush_screen_vsync();
-    xSemaphoreGive(fb_mutex);
-
-    static int last_triggered_min = -1;
-
-    if (g_slide_enabled && !is_editing_time && dane_czasu.tm_sec == 20)
-    {
-        if ((dane_czasu.tm_min % g_slide_interval == 0) && (dane_czasu.tm_min != last_triggered_min))
-        {
-            last_triggered_min = dane_czasu.tm_min;
-            g_trigger_auto_photo = true;
-        }
-    }
-    if (dane_czasu.tm_sec != 20)
-    {
-        last_triggered_min = -1; // Reset blokady po minięciu 20. sekundy
-    }
-
-    // 6. Wybudzamy task gaszenia dwukropka (który po 500 ms tylko go zamaluje na czarno)
-    xTaskNotifyGive(hTaskDisableColon);
-
-    // rtc_end = esp_timer_get_time();
-    // printf("[PROFILER] RENDER RTC (print_RTC) zajął: %llu us\n", (rtc_end - rtc_start));
+    set_ntp_and_demo_menu();
 }
 //=====================================================================================================
 //=====================================================================================================
@@ -771,27 +236,6 @@ void draw_hollow_rectangle(uint16_t *buffer, uint16_t buf_w, uint16_t buf_h,
 //=====================================================================================================
 //=====================================================================================================
 
-//=====================================================================================================
-//=====================================================================================================
-//=====================================================================================================
-void set_minutes_menu(void)
-{
-    rx8025t_time_t t;
-    if (gk_rtc_get_time(&t) != ESP_OK)
-    {
-        is_editing_time = false;
-        return;
-    }
-    uint8_t new_min = edit_number_menu("SET MINUTS", 280, t.minute, 0, 59, false);
-    if (gk_rtc_get_time(&t) == ESP_OK)
-    {
-        t.minute = new_min;
-        if (gk_rtc_set_time(&t) == ESP_OK)
-        {
-            sync_internal_rtc_with_rx8025t();
-        }
-    }
-}
 //=====================================================================================================
 //=====================================================================================================
 //=====================================================================================================
@@ -853,98 +297,6 @@ void show_debug_touch(uint16_t touchX, uint16_t touchY)
 //=====================================================================================================
 //=====================================================================================================
 //=====================================================================================================
-void vTaskMenuEngine(void *pvParameters)
-{
-    uint32_t menu_choice = 0;
-
-    printf("[SYSTEM] Zadanie vTaskMenuEngine gotowe i zablokowane na kolejce powiadomień.\n");
-    while (1)
-    {
-        // Funkcja czeka na powiadomienie i zapisuje przekazaną liczbę do zmiennej
-        xTaskNotifyWait(0x00, ULONG_MAX, &menu_choice, portMAX_DELAY);
-        xSemaphoreTake(fb_mutex, portMAX_DELAY);
-        if (hTaskDisableColon != NULL)
-        {
-            xTaskNotifyStateClear(hTaskDisableColon);
-        }
-        if (hTaskDisableColon != NULL)
-        {
-            vTaskSuspend(hTaskDisableColon);
-        }
-
-        // --- TWARDE CZYSZCZENIE SPRZĘTOWEGO POTOKU PRZED MENU ---
-        safe_clear_screen(back_buffer, 0x0000);
-        flush_screen_vsync();
-        xSemaphoreGive(fb_mutex);
-
-        vTaskDelay(pdMS_TO_TICKS(40)); // Dajemy czas na pełne przełączenie ekranu
-
-        if (menu_choice == 1)
-        {
-            set_minutes_menu();
-        }
-        else if (menu_choice == 2)
-        {
-            set_hours_menu();
-        }
-        else if (menu_choice == 3)
-        {
-            set_light_menu();
-        }
-        else if (menu_choice == 4) // NOWOŚĆ: POWIADOMIENIE NR 4
-        {
-            set_day_menu();
-        }
-        else if (menu_choice == 5) // NOWOŚĆ: POWIADOMIENIE NR 5
-        {
-            set_month_menu();
-        }
-        else if (menu_choice == 6) // USTAWIENIE ROKU
-        {
-            set_year_menu();
-        }
-        else if (menu_choice == 7) // NOWOŚĆ: WYWOŁANIE MENU NTP
-        {
-            set_ntp_and_demo_menu();
-        }
-
-        // --- KLUCZOWY FIX PO WCIŚNIĘCIU DONE ---
-        // ====================================================================
-        // GLOBALNY SPRZĘTOWY RESET POTOKU PO WYJŚCIU Z JAKIEGOKOLWIEK MENU
-        // ====================================================================
-        xSemaphoreTake(fb_mutex, portMAX_DELAY);
-        vTaskDelay(pdMS_TO_TICKS(20));
-
-        // 2. Czyścimy bufor tła na idealną czerń i przełączamy klatkę
-        safe_clear_screen(back_buffer, 0x0000);
-        flush_screen_vsync();
-
-        xSemaphoreGive(fb_mutex);
-
-        old_seconds = 111;
-        is_editing_time = false;
-        apply_scheduled_brightness(dane_czasu.tm_hour, true);
-
-        // 5. Oczyszczamy zaległe powiadomienia i budzimy dwukropek w stanie czystym
-        if (hTaskDisableColon != NULL)
-        {
-            uint32_t ulDummy;
-            xTaskNotifyStateClear(hTaskDisableColon);
-            xTaskNotifyWait(0x00, ULONG_MAX, &ulDummy, 0); // Błyskawiczne opróżnienie kolejki powiadomień bez czekania (tick = 0)
-            vTaskResume(hTaskDisableColon);
-        }
-
-        // 6. Budzimy skanowanie ekranu głównego zegara
-        printf("[ENGINE] Menu zakończone globalnie. Wznawiam vTaskTouch...\n");
-        if (hTaskTouch != NULL)
-        {
-            vTaskResume(hTaskTouch);
-        }
-    }
-}
-//=====================================================================================================
-//=====================================================================================================
-//=====================================================================================================
 void draw_common_menu_base(void)
 {
     // MINUS X 40-240 Y 165-390
@@ -968,141 +320,6 @@ void draw_common_menu_base(void)
     draw_text(back_buffer, LCD_H_RES, LCD_V_RES, "DONE", 400, 430, 120.0f, 0xFFFF);
     draw_hollow_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 312, 450, 400, 90, 4, 0xFFFF);
 }
-//=====================================================================================================
-//=====================================================================================================
-//=====================================================================================================
-void set_hours_menu(void)
-{
-    rx8025t_time_t t;
-    if (gk_rtc_get_time(&t) != ESP_OK)
-    {
-        is_editing_time = false;
-        return;
-    }
-    uint8_t new_h = edit_number_menu("SET HOURS", 300, t.hour, 0, 23, false);
-    if (gk_rtc_get_time(&t) == ESP_OK)
-    {
-        t.hour = new_h;
-        if (gk_rtc_set_time(&t) == ESP_OK)
-        {
-            sync_internal_rtc_with_rx8025t();
-        }
-    }
-}
-//=====================================================================================================
-//=====================================================================================================
-//=====================================================================================================
-void reset_seconds_to_zero(void)
-{
-    rx8025t_time_t final_time;
-
-    // 1. Pobieramy AKTUALNY pełny stan rejestrów z chipu RX8025T
-    if (gk_rtc_get_time(&final_time) == ESP_OK)
-    {
-        // 2. Zerujemy sekundy w strukturze
-        final_time.second = 59;
-
-        // 3. Zapisujemy zaktualizowaną strukturę z zerem z powrotem do układu RX8025T
-        if (gk_rtc_set_time(&final_time) == ESP_OK)
-        {
-            printf("[RTC] Sekundy wyzerowane w układzie zewnętrznym RX8025T.\n");
-
-            // 4. Synchronizujemy wbudowane, wewnętrzne RTC ESP32P4 z nowymi danymi z kostki
-            sync_internal_rtc_with_rx8025t();
-            printf("[RTC] Wewnętrzne RTC ESP32P4 zsynchronizowane z nową bazą czasu.\n");
-        }
-        else
-        {
-            printf("[ERROR] Nie udało się zapisać wyzerowanych sekund do RX8025T!\n");
-        }
-    }
-    else
-    {
-        printf("[ERROR] Brak komunikacji z RX8025T przy próbie zerowania sekund!\n");
-    }
-}
-//=====================================================================================================
-//=====================================================================================================
-//=====================================================================================================
-void set_day_menu(void)
-{
-    wait_for_release();
-    rx8025t_time_t t;
-    if (gk_rtc_get_time(&t) != ESP_OK)
-    {
-        is_editing_time = false;
-        return;
-    }
-    uint8_t max_d = get_max_days_in_month((t.year < 2000) ? t.year + 2000 : t.year, t.month);
-    uint8_t new_d = edit_number_menu("SET DAY", 280, t.day, 1, max_d, false);
-    if (gk_rtc_get_time(&t) == ESP_OK)
-    {
-        t.day = new_d;
-        if (gk_rtc_set_time(&t) == ESP_OK)
-        {
-            sync_internal_rtc_with_rx8025t();
-        }
-    }
-}
-//=====================================================================================================
-//=====================================================================================================
-//=====================================================================================================
-void set_year_menu(void)
-{
-    rx8025t_time_t t;
-    if (gk_rtc_get_time(&t) != ESP_OK)
-    {
-        is_editing_time = false;
-        return;
-    }
-    int start_y = (t.year < 2000) ? t.year + 2000 : t.year;
-    int new_y = edit_number_menu("SET YEAR", 280, start_y, 2026, 2099, true);
-    if (gk_rtc_get_time(&t) == ESP_OK)
-    {
-        t.year = new_y;
-        uint8_t max_d = get_max_days_in_month(t.year, t.month);
-        if (t.day > max_d)
-        {
-            t.day = max_d;
-        }
-        if (gk_rtc_set_time(&t) == ESP_OK)
-        {
-            sync_internal_rtc_with_rx8025t();
-        }
-    }
-}
-//=====================================================================================================
-//=====================================================================================================
-//=====================================================================================================
-void set_month_menu(void)
-{
-    wait_for_release();
-    rx8025t_time_t t;
-    if (gk_rtc_get_time(&t) != ESP_OK)
-    {
-        is_editing_time = false;
-        return;
-    }
-    uint8_t new_m = edit_number_menu("SET MONTH", 280, t.month, 1, 12, false);
-    if (gk_rtc_get_time(&t) == ESP_OK)
-    {
-        t.month = new_m;
-        uint8_t max_d = get_max_days_in_month((t.year < 2000) ? t.year + 2000 : t.year, t.month);
-        if (t.day > max_d)
-        {
-            t.day = max_d;
-        }
-        if (gk_rtc_set_time(&t) == ESP_OK)
-        {
-            sync_internal_rtc_with_rx8025t();
-        }
-    }
-}
-
-//=====================================================================================================
-//=====================================================================================================
-//=====================================================================================================
-
 //=====================================================================================================
 //=====================================================================================================
 //=====================================================================================================
@@ -2089,32 +1306,156 @@ void set_ntp_menu(void)
 //=====================================================================================================
 //=====================================================================================================
 //=====================================================================================================
+static void c6_progress_ui_cb(int percent, const char *status_text)
+{
+    if (percent < 0)
+        percent = 0;
+    if (percent > 100)
+        percent = 100;
+    xSemaphoreTake(fb_mutex, portMAX_DELAY);
+    draw_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 0, 290, 1024, 52, 0x0000);
+    if (status_text)
+        draw_text(back_buffer, LCD_H_RES, LCD_V_RES, status_text, 112, 295, 42.0f, 0xFFE0);
+    uint16_t bar_w = (uint16_t)(percent * 8);
+    draw_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 113, 355, bar_w, 60, 0x07E0);
+    draw_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 113 + bar_w, 355, 800 - bar_w, 60, 0x0000);
+    char txt_pct[16];
+    snprintf(txt_pct, sizeof(txt_pct), "%d%%", percent);
+    draw_text(back_buffer, LCD_H_RES, LCD_V_RES, txt_pct, 476, 360, 52.0f, 0xFFFF);
+    flush_screen_vsync();
+    memcpy(back_buffer, (void *)fbs[active_fb_idx], LCD_H_RES * LCD_V_RES * 2);
+    xSemaphoreGive(fb_mutex);
+}
+//=====================================================================================================
+//=====================================================================================================
+//=====================================================================================================
+void set_c6_fw_menu(void)
+{
+    char ver_str[48] = {0};
+    char header_buf[64] = {0};
+    bool is_v3 = false;
+    c6_get_fw_version_info(ver_str, sizeof(ver_str), &is_v3);
+    snprintf(header_buf, sizeof(header_buf), "C6 FW: %s", ver_str);
+    xSemaphoreTake(fb_mutex, portMAX_DELAY);
+    safe_clear_screen(back_buffer, 0x0000);
+    draw_text(back_buffer, LCD_H_RES, LCD_V_RES, header_buf, 112, 30, 56.0f, is_v3 ? 0x07E0 : 0xFFE0);
+    draw_hollow_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 56, 130, 430, 100, 4, 0x07E0);
+    draw_text(back_buffer, LCD_H_RES, LCD_V_RES, "UPGRADE -> 3.1.0", 80, 152, 42.0f, 0x07E0);
+    draw_hollow_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 538, 130, 430, 100, 4, 0x07FF);
+    draw_text(back_buffer, LCD_H_RES, LCD_V_RES, "DOWNGRADE -> 2.x", 560, 152, 42.0f, 0x07FF);
+    // draw_hollow_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 106, 348, 814, 74, 4, 0xFFFF);
+    draw_hollow_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 312, 460, 400, 90, 4, 0xFFFF);
+    draw_text(back_buffer, LCD_H_RES, LCD_V_RES, "DONE", 439, 462, 80.0f, 0xFFFF);
+    flush_screen_vsync();
+    memcpy(back_buffer, (void *)fbs[active_fb_idx], LCD_H_RES * LCD_V_RES * 2);
+    xSemaphoreGive(fb_mutex);
+    wait_for_release();
+    global_is_touched = false;
+    vTaskResume(hTaskHardwareTouchDriver);
+    while (1)
+    {
+        uint16_t tx = global_touchX, ty = global_touchY;
+        if (global_is_touched)
+        {
+            if (tx >= 312 && tx <= 712 && ty >= 460 && ty <= 550)
+                break;
+            //=========================================================
+            if (tx >= 56 && tx <= 486 && ty >= 130 && ty <= 230)
+            {
+                vTaskSuspend(hTaskHardwareTouchDriver);
+                xSemaphoreTake(fb_mutex, portMAX_DELAY);
+                draw_hollow_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 106, 348, 814, 74, 4, 0xFFFF);
+                flush_screen_vsync();
+                memcpy(back_buffer, (void *)fbs[active_fb_idx], LCD_H_RES * LCD_V_RES * 2);
+                xSemaphoreGive(fb_mutex);
+
+                if (strcmp(ver_str, "3.1.0") == 0)
+                {
+                    c6_progress_ui_cb(100, "Already 3.1.0!");
+                }
+                else
+                {
+                    bool ok = c6_flash_from_embedded_zip("c6_v3.bin", c6_progress_ui_cb);
+                    if (ok)
+                    {
+                        c6_get_fw_version_info(ver_str, sizeof(ver_str), &is_v3);
+                        snprintf(header_buf, sizeof(header_buf), "C6 FW: %s", ver_str);
+                        xSemaphoreTake(fb_mutex, portMAX_DELAY);
+                        draw_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 0, 20, 1024, 80, 0x0000);
+                        draw_text(back_buffer, LCD_H_RES, LCD_V_RES, header_buf, 112, 30, 56.0f, is_v3 ? 0x07E0 : 0xFFE0);
+                        flush_screen_vsync();
+                        memcpy(back_buffer, (void *)fbs[active_fb_idx], LCD_H_RES * LCD_V_RES * 2);
+                        xSemaphoreGive(fb_mutex);
+                    }
+                }
+                global_is_touched = false;
+                vTaskResume(hTaskHardwareTouchDriver);
+                vTaskDelay(pdMS_TO_TICKS(50));
+                wait_for_release();
+                global_is_touched = false;
+            }
+            //=========================================================
+            if (tx >= 538 && tx <= 968 && ty >= 130 && ty <= 230)
+            {
+                vTaskSuspend(hTaskHardwareTouchDriver);
+                xSemaphoreTake(fb_mutex, portMAX_DELAY);
+                draw_hollow_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 106, 348, 814, 74, 4, 0xFFFF);
+                flush_screen_vsync();
+                memcpy(back_buffer, (void *)fbs[active_fb_idx], LCD_H_RES * LCD_V_RES * 2);
+                xSemaphoreGive(fb_mutex);
+
+                if (!is_v3 && strncmp(ver_str, "UNKNOWN", 7) != 0)
+                {
+                    c6_progress_ui_cb(100, "Already v2.x!");
+                }
+                else
+                {
+                    bool ok = c6_flash_from_embedded_zip("c6_v2.bin", c6_progress_ui_cb);
+                    if (ok)
+                    {
+                        c6_get_fw_version_info(ver_str, sizeof(ver_str), &is_v3);
+                        snprintf(header_buf, sizeof(header_buf), "C6 FW: %s", ver_str);
+                        xSemaphoreTake(fb_mutex, portMAX_DELAY);
+                        draw_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 0, 20, 1024, 80, 0x0000);
+                        draw_text(back_buffer, LCD_H_RES, LCD_V_RES, header_buf, 112, 30, 56.0f, is_v3 ? 0x07E0 : 0xFFE0);
+                        flush_screen_vsync();
+                        memcpy(back_buffer, (void *)fbs[active_fb_idx], LCD_H_RES * LCD_V_RES * 2);
+                        xSemaphoreGive(fb_mutex);
+                    }
+                }
+                global_is_touched = false;
+                vTaskResume(hTaskHardwareTouchDriver);
+                vTaskDelay(pdMS_TO_TICKS(50));
+                wait_for_release();
+                global_is_touched = false;
+            }
+            //=========================================================
+        }
+        vTaskDelay(pdMS_TO_TICKS(30));
+    }
+    wait_for_release();
+}
+//=====================================================================================================
+//=====================================================================================================
+//=====================================================================================================
 void refresh_menu_self(void)
 {
     xSemaphoreTake(fb_mutex, portMAX_DELAY);
     memset(back_buffer, 0x00, 1024 * 600 * 2);
     // Zamiast środkowego PAINT, wstaw:
-    draw_hollow_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 56, 150, 400, 100, 4, 0xFFE0);
-    draw_text(back_buffer, LCD_H_RES, LCD_V_RES, "PAINT", 164, 158, 80.0f, 0xFFE0);
-    draw_hollow_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 568, 150, 400, 100, 4, 0xFFE0);
-    draw_text(back_buffer, LCD_H_RES, LCD_V_RES, "SLIDE", 676, 158, 80.0f, 0xFFE0);
+    draw_hollow_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 56, 150, 400, 100, 4, 0x07FF);
+    draw_text(back_buffer, LCD_H_RES, LCD_V_RES, " WiFi", 164, 158, 80.0f, 0x07FF);
+    draw_hollow_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 568, 150, 400, 100, 4, 0x07FF);
+    draw_text(back_buffer, LCD_H_RES, LCD_V_RES, " OTA!", 676, 158, 80.0f, 0x07FF);
 
-    draw_hollow_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 56, 5, 400, 90, 4, 0x07E0);
-    draw_text(back_buffer, LCD_H_RES, LCD_V_RES, "NTP", 200, 7, 80.0f, 0x07E0);
-    draw_hollow_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 568, 5, 400, 90, 4, 0xF100);
-    draw_text(back_buffer, LCD_H_RES, LCD_V_RES, "DEMO", 697, 7, 80.0f, 0xF100);
-    draw_hollow_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 56, 305, 400, 90, 4, 0x07FF);
-    draw_text(back_buffer, LCD_H_RES, LCD_V_RES, "WiFi", 185, 307, 80.0f, 0x07FF);
-    draw_hollow_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 568, 305, 400, 90, 4, 0x07FF);
-    draw_text(back_buffer, LCD_H_RES, LCD_V_RES, "OTA!", 695, 307, 80.0f, 0x07FF);
-    draw_hollow_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 312, 430, 400, 90, 4, 0xFFFF);
-    draw_text(back_buffer, LCD_H_RES, LCD_V_RES, "DONE", 439, 432, 80.0f, 0xFFFF);
+    draw_hollow_rectangle(back_buffer, LCD_H_RES, LCD_V_RES, 312, 430, 400, 90, 4, 0xFFE0);
+    draw_text(back_buffer, LCD_H_RES, LCD_V_RES, "C6 FW", 439, 432, 80.0f, 0xFFE0);
     flush_screen_vsync();
     memcpy(back_buffer, (void *)fbs[active_fb_idx], LCD_H_RES * LCD_V_RES * 2);
     xSemaphoreGive(fb_mutex);
     wait_for_release();
 }
-
+//=====================================================================================================
 void set_ntp_and_demo_menu(void)
 {
     bool exit_menu = false;
@@ -2127,52 +1468,14 @@ void set_ntp_and_demo_menu(void)
 
     vTaskResume(hTaskHardwareTouchDriver);
 
-    while (!exit_menu)
+    while (1)
     {
         uint16_t tx = global_touchX, ty = global_touchY;
 
         if (global_is_touched)
         {
-            // Obsluga przycisku NTP (lewa gorna cwiartka)
-            if (tx >= 56 && tx <= 456 && ty >= 5 && ty <= 95)
-            {
-                set_ntp_menu();
-                vTaskDelay(pdMS_TO_TICKS(30));
-                vTaskResume(hTaskHardwareTouchDriver);
-                vTaskDelay(pdMS_TO_TICKS(150));
-                refresh_menu_self(); // Czyste wywołanie odświeżenia
-            }
-
-            // Obsluga przycisku DEMO (prawa gorna cwiartka)
-            if (tx >= 568 && tx <= 968 && ty >= 5 && ty <= 95)
-            {
-                printf("[MENU NTP] -> Uruchamiam Vector Dots Demo...\n");
-                vTaskDelay(pdMS_TO_TICKS(30));
-                run_vector_dots_demo_loop();
-                refresh_menu_self();
-                wait_for_release();
-                demo_exit_requested = false;
-                global_is_touched = false;
-                vTaskDelay(pdMS_TO_TICKS(30));
-            }
-            // PAINT (lewy środek: X=56..456, Y=250..350)
-            if (tx >= 56 && tx <= 456 && ty >= 150 && ty <= 250)
-            {
-                printf("[MENU NTP/DEMO] -> Wybrano PAINT\n");
-                run_paint_menu();
-                exit_menu = true;
-            }
-            // SLIDE (prawy środek: X=568..968, Y=250..350)
-            if (tx >= 568 && tx <= 968 && ty >= 150 && ty <= 250)
-            {
-                printf("[MENU NTP/DEMO] -> Wybrano SLIDE\n");
-                set_slide_menu();
-                refresh_menu_self();
-                vTaskResume(hTaskHardwareTouchDriver);
-            }
-
             // Obsluga przycisku OTA UPDATE (wyjscie na dolnym pasku)
-            if (tx >= 568 && tx <= 968 && ty >= 305 && ty <= 395)
+            if (tx >= 568 && tx <= 968 && ty >= 150 && ty <= 250)
             {
                 printf("[MENU NTP] -> Kliknieto OTA! \n");
                 set_ota_menu();
@@ -2180,14 +1483,16 @@ void set_ntp_and_demo_menu(void)
                 vTaskResume(hTaskHardwareTouchDriver);
             }
 
-            // Obsluga przycisku DONE (wyjscie na dolnym pasku)
+            // Obsluga przycisku C6 FW (wyjscie na dolnym pasku)
             if (tx >= 312 && tx <= 712 && ty >= 430 && ty <= 520)
             {
-                printf("[MENU NTP] -> Kliknieto DONE. Powrot.\n");
-                exit_menu = true;
+                printf("[MENU NTP] -> Kliknieto C6 FW. Powrot.\n");
+                set_c6_fw_menu();
+                refresh_menu_self();
+                vTaskResume(hTaskHardwareTouchDriver);
             }
             // Obsluga przycisku WiFi (wyjscie na dolnym pasku)
-            if (tx >= 56 && tx <= 456 && ty >= 305 && ty <= 395)
+            if (tx >= 56 && tx <= 456 && ty >= 150 && ty <= 250)
             {
                 start_wifi_portal();
 
@@ -2223,17 +1528,6 @@ void set_ntp_and_demo_menu(void)
     wait_for_release();
     vTaskDelay(pdMS_TO_TICKS(150));
     old_seconds = 111;
-}
-//=====================================================================================================
-//=====================================================================================================
-//=====================================================================================================
-void run_vector_dots_demo_loop(void)
-{
-    // NEW VECTOR DOTS DEMO
-    wait_for_release();
-    vTaskDelay(pdMS_TO_TICKS(200));
-    start_vectordots_ball();
-    vTaskDelay(pdMS_TO_TICKS(50));
 }
 //=====================================================================================================
 //=====================================================================================================
